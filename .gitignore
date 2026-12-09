@@ -12,6 +12,7 @@ outputs/
 
 # Model weights
 models/*.pt
+!models/best.pt
 !models/MANIFEST.json
 
 # Python
