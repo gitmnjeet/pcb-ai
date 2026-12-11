@@ -121,3 +121,89 @@ class TestMergeDatasetSkipsUnlabeled:
 
         out_images = list((output / "train" / "images").glob("*"))
         assert len(out_images) == 2
+
+
+class TestRepeatedMergesLeaveNoStaleFiles:
+    """Regression: merging only ever added files, so anything a source dataset
+    dropped between runs lingered in PCB_Combined and was silently trained on."""
+
+    def _source(self, tmp_path, name, files):
+        ds = tmp_path / name
+        for split in ["train", "valid", "test"]:
+            (ds / split / "images").mkdir(parents=True, exist_ok=True)
+            (ds / split / "labels").mkdir(parents=True, exist_ok=True)
+        for stem in files:
+            (ds / "train" / "images" / f"{stem}.jpg").write_bytes(b"img-" + stem.encode())
+            (ds / "train" / "labels" / f"{stem}.txt").write_text("0 0.5 0.5 0.1 0.1\n")
+        return ds
+
+    def _run(self, ds, output, monkeypatch, **kw):
+        from collections import Counter
+        monkeypatch.setattr(merge_datasets_module, "OUTPUT", output)
+        merge_datasets_module.make_dirs(**kw)
+        merge_dataset(ds, "src", {0: 0}, include_unlabeled=False, class_counts=Counter())
+
+    def _names(self, output, kind="images"):
+        return sorted(p.name for p in (output / "train" / kind).glob("*"))
+
+    def test_second_run_drops_files_removed_from_the_source(self, tmp_path, monkeypatch):
+        output = tmp_path / "combined"
+        ds = self._source(tmp_path, "src", ["a", "b", "c"])
+        self._run(ds, output, monkeypatch)
+        assert self._names(output) == ["src_a.jpg", "src_b.jpg", "src_c.jpg"]
+
+        # The source dataset loses "b" and "c" before the next merge.
+        for stem in ("b", "c"):
+            (ds / "train" / "images" / f"{stem}.jpg").unlink()
+            (ds / "train" / "labels" / f"{stem}.txt").unlink()
+        self._run(ds, output, monkeypatch)
+
+        assert self._names(output) == ["src_a.jpg"]
+        assert self._names(output, "labels") == ["src_a.txt"]
+
+    def test_rerun_with_unchanged_sources_is_identical(self, tmp_path, monkeypatch):
+        output = tmp_path / "combined"
+        ds = self._source(tmp_path, "src", ["a", "b"])
+        self._run(ds, output, monkeypatch)
+        first = self._names(output)
+        self._run(ds, output, monkeypatch)
+        assert self._names(output) == first
+
+    def test_no_clean_appends(self, tmp_path, monkeypatch):
+        output = tmp_path / "combined"
+        ds = self._source(tmp_path, "src", ["a", "b"])
+        self._run(ds, output, monkeypatch)
+        (ds / "train" / "images" / "b.jpg").unlink()
+        (ds / "train" / "labels" / "b.txt").unlink()
+        self._run(ds, output, monkeypatch, clean=False)
+        assert self._names(output) == ["src_a.jpg", "src_b.jpg"]
+
+    def test_cleaning_is_narrow_and_never_touches_other_files(self, tmp_path, monkeypatch):
+        output = tmp_path / "combined"
+        output.mkdir()
+        (output / "NOTES.txt").write_text("keep me")
+        (output / "train").mkdir()
+        (output / "train" / "my_extra_file.txt").write_text("keep me too")
+        monkeypatch.setattr(merge_datasets_module, "OUTPUT", output)
+
+        merge_datasets_module.make_dirs()
+
+        assert (output / "NOTES.txt").read_text() == "keep me"
+        assert (output / "train" / "my_extra_file.txt").read_text() == "keep me too"
+
+    def test_stray_non_image_files_are_not_copied(self, tmp_path, monkeypatch):
+        output = tmp_path / "combined"
+        ds = self._source(tmp_path, "src", ["a"])
+        (ds / "train" / "images" / ".DS_Store").write_bytes(b"junk")
+        (ds / "train" / "images" / "Thumbs.db").write_bytes(b"junk")
+        (ds / "train" / "labels" / "Thumbs.txt").write_text("0 0.5 0.5 0.1 0.1\n")
+        self._run(ds, output, monkeypatch)
+        assert self._names(output) == ["src_a.jpg"]
+
+    def test_stale_data_yaml_is_removed(self, tmp_path, monkeypatch):
+        output = tmp_path / "combined"
+        output.mkdir()
+        (output / "data.yaml").write_text("old: true")
+        monkeypatch.setattr(merge_datasets_module, "OUTPUT", output)
+        merge_datasets_module.make_dirs()
+        assert not (output / "data.yaml").exists()

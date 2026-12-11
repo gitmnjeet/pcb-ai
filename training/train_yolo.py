@@ -40,11 +40,24 @@ script auto-promote the result to a stable models/best.pt so
 inference and validate() never need to guess a run folder name
 again (see training/inference.py's resolve_model_path()).
 
+Resume + multi_scale (see training/train_config.py for the details)
+-------------------------------------------------------------------
+--resume now finds runs/<run-name>*/weights/last.pt and resumes THAT. It
+used to load the base checkpoint, which Ultralytics does not treat as
+resumable — it logged a warning and quietly started over from epoch 0.
+If the run it finds already finished (or can't be resumed), it now says
+so and exits instead of silently training something else.
+
+multi_scale is passed in the type the installed Ultralytics expects (a
+0.5 fraction on current versions). A bare True is read as 1.0 there,
+which sampled training image sizes from 32px up to 2x imgsz.
+
 Usage
 -----
     python training/train_yolo.py
     python training/train_yolo.py --epochs 150 --imgsz 800 --batch 8
-    python training/train_yolo.py --resume
+    python training/train_yolo.py --resume                       # latest interrupted run
+    python training/train_yolo.py --resume runs/pcb_detector/weights/last.pt
 
 Author : Jasmeen
 =========================================================
@@ -59,7 +72,25 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import torch
+import ultralytics
 from ultralytics import YOLO
+
+try:  # `python -m training.train_yolo` / imported as a package
+    from training.train_config import (
+        build_train_kwargs,
+        installed_default_cfg,
+        is_resumable_checkpoint,
+        multi_scale_kwargs,
+        resolve_resume_candidates,
+    )
+except ImportError:  # `python training/train_yolo.py` puts training/ itself on sys.path
+    from train_config import (
+        build_train_kwargs,
+        installed_default_cfg,
+        is_resumable_checkpoint,
+        multi_scale_kwargs,
+        resolve_resume_candidates,
+    )
 
 # ==========================================================
 # Paths
@@ -91,7 +122,15 @@ def parse_args():
     parser.add_argument("--patience", type=int, default=20)
     parser.add_argument("--run-name", type=str, default=DEFAULT_RUN_NAME)
     parser.add_argument("--device", default=DEFAULT_DEVICE)
-    parser.add_argument("--resume", action="store_true", help="Resume the last interrupted run.")
+    parser.add_argument(
+        "--resume", nargs="?", const="auto", default=None, metavar="LAST_PT",
+        help=(
+            "Resume an interrupted run. With no value, resumes the most recent "
+            "resumable runs/<run-name>*/weights/last.pt; or pass the path to a "
+            "specific last.pt. Other training flags are ignored when resuming "
+            "(the checkpoint's own settings are used)."
+        ),
+    )
     parser.add_argument("--no-promote", action="store_true",
                          help="Skip copying the result to models/best.pt after training.")
     return parser.parse_args()
@@ -109,73 +148,86 @@ def print_configuration(args):
     print(f"Workers   : {args.workers}")
     print(f"Device    : {args.device}")
     print(f"Run name  : {args.run_name}")
+    if args.resume:
+        print(f"Resume    : {'latest last.pt' if args.resume == 'auto' else args.resume}")
     print("=" * 60)
 
 
 # ==========================================================
 
 
+def _save_dir_of(model, fallback: Path) -> Path:
+    save_dir = getattr(getattr(model, "trainer", None), "save_dir", None)
+    return Path(save_dir) if save_dir is not None else fallback
+
+
+def resume_training(args) -> Path:
+    """Resumes from a real training checkpoint, or exits with a clear
+    reason. Never falls through to starting a different run."""
+
+    candidates = resolve_resume_candidates(args.resume, OUTPUT, args.run_name)
+
+    skipped = []
+    for last in candidates:
+        model = YOLO(str(last))
+
+        # model.ckpt is what Ultralytics itself inspects to decide whether
+        # a resume is possible; None means this version doesn't expose it,
+        # in which case let Ultralytics decide.
+        ckpt = getattr(model, "ckpt", None)
+        if ckpt is not None and not is_resumable_checkpoint(ckpt):
+            skipped.append(last)
+            continue
+
+        run_dir = last.parent.parent
+        print(f"Resuming interrupted run from {last}")
+
+        resume_kwargs = dict(
+            resume=True,
+            # The checkpoint stores absolute paths from the machine that
+            # trained it (e.g. Colab's /content/...). Point the run back
+            # at this checkout's folders.
+            save_dir=str(run_dir),
+            device=args.device,
+            workers=args.workers,
+        )
+        if Path(args.dataset).exists():
+            resume_kwargs["data"] = str(args.dataset)
+
+        model.train(**resume_kwargs)
+        return _save_dir_of(model, run_dir)
+
+    listing = "\n".join(f"  - {p}" for p in skipped)
+    raise SystemExit(
+        "Nothing to resume: every matching checkpoint is already finished or "
+        "has no optimizer state, so Ultralytics could only start a NEW run "
+        "(which is not what --resume means).\n"
+        f"{listing}\n"
+        "Start a fresh run without --resume, or fine-tune from a finished run "
+        "with `--model path/to/best.pt`."
+    )
+
+
 def train(args) -> Path:
     """Returns the actual save_dir Ultralytics used for this run
     (not a reconstructed guess — see module docstring)."""
 
+    if args.resume:
+        return resume_training(args)
+
     model = YOLO(args.model)
 
-    train_kwargs = dict(
-        data=str(args.dataset),
-        epochs=args.epochs,
-        imgsz=args.imgsz,
-        batch=args.batch,
-        workers=args.workers,
-        device=args.device,
-        project=str(OUTPUT),
-        name=args.run_name,
-        patience=args.patience,
-        resume=args.resume,
-        pretrained=True,
-        optimizer="auto",
-        lr0=0.01,
-        cos_lr=True,
-        cache=True,
-        amp=True,
-        plots=True,
-        save=True,
-        save_period=10,
-        val=True,
-        verbose=True,
+    train_kwargs = build_train_kwargs(args, OUTPUT)
 
-        # ---- Augmentation, tuned for small-object PCB defects ----
-        # Defects (mouse bites, spurs, pin-holes) are tiny relative
-        # to the board, so scale variance during training matters
-        # more than usual — keep it on. Shear/perspective are left
-        # at 0: PCB photos are flat, rigid boards, so these would
-        # just teach the model to expect distortions that don't
-        # occur in real inspection photos.
-        scale=0.5,
-        degrees=5.0,       # small tolerance for camera tilt
-        translate=0.1,
-        shear=0.0,
-        perspective=0.0,
-        flipud=0.5,        # copper-trace patterns are meaningful
-        fliplr=0.5,        # both ways up/mirrored; silkscreen text
-                            # orientation doesn't matter for this task
-        mixup=0.0,          # blending two boards tends to hurt tiny
-                            # defect boundaries more than it helps
-        copy_paste=0.0,     # ultralytics' copy_paste targets
-                            # instance-segmentation masks; not a good
-                            # fit for bbox-only detection labels here
-    )
+    # multi_scale's type differs between Ultralytics versions (float fraction
+    # now, bool before); pass whichever the installed version expects, or
+    # nothing if it has no such argument. No blanket `except TypeError`
+    # around the run: that would restart a long training run on any
+    # unrelated TypeError.
+    train_kwargs.update(multi_scale_kwargs(installed_default_cfg()))
+    print(f"multi_scale: {train_kwargs.get('multi_scale', 'not supported by installed ultralytics')}")
 
-    # multi_scale (random +/-50% image size per batch) is a genuine
-    # accuracy lever for datasets with wide object-size variance, but
-    # its availability depends on the installed ultralytics version —
-    # attempt it, and train without it rather than crash a long run
-    # over one unsupported kwarg.
-    try:
-        model.train(multi_scale=True, **train_kwargs)
-    except TypeError:
-        print("Installed ultralytics version does not support multi_scale — training without it.")
-        model.train(**train_kwargs)
+    model.train(**train_kwargs)
 
     save_dir = getattr(getattr(model, "trainer", None), "save_dir", None)
     if save_dir is None:
@@ -194,7 +246,7 @@ def train(args) -> Path:
 # ==========================================================
 
 
-def validate(run_dir: Path):
+def validate(run_dir: Path, dataset: Path | None = None):
     print("\nRunning Validation...\n")
 
     weights = run_dir / "weights" / "best.pt"
@@ -203,7 +255,14 @@ def validate(run_dir: Path):
         return None
 
     model = YOLO(weights)
-    metrics = model.val()
+
+    # Name the dataset explicitly. Without it Ultralytics reuses the path
+    # baked into the checkpoint, which breaks when the run was trained on
+    # another machine (e.g. Colab).
+    val_kwargs = {}
+    if dataset is not None and Path(dataset).exists():
+        val_kwargs["data"] = str(dataset)
+    metrics = model.val(**val_kwargs)
 
     print("\nValidation Complete\n")
     print(metrics)
@@ -251,7 +310,14 @@ def promote(run_dir: Path, args, metrics) -> None:
         "base_model": args.model,
         "epochs": args.epochs,
         "imgsz": args.imgsz,
+        "ultralytics_version": getattr(ultralytics, "__version__", "unknown"),
+        "resumed": bool(args.resume),
         "metrics": metric_summary,
+        "metrics_note": (
+            "Measured by model.val() on the dataset's validation split. "
+            "This is NOT a held-out test score; run scripts/evaluate_model.py "
+            "for per-class results on the test split."
+        ),
     }
     (MODELS_DIR / "MANIFEST.json").write_text(json.dumps(manifest, indent=2))
 
@@ -267,7 +333,7 @@ def main():
     print_configuration(args)
 
     run_dir = train(args)
-    metrics = validate(run_dir)
+    metrics = validate(run_dir, args.dataset)
 
     if not args.no_promote:
         promote(run_dir, args, metrics)

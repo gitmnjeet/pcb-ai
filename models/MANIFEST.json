@@ -1,0 +1,61 @@
+{
+  "reconstructed": true,
+  "reconstruction_note": "This file did not exist in the project archive. It was reconstructed from metadata embedded in models/best.pt (read without executing the checkpoint). It was not written by train_yolo.py/promote_model.py and nothing in it was re-measured.",
+  "model_file": "models/best.pt",
+  "sha256": "4f11665eaf416f09237213a1f1cf7c23ad06b1cd49358c8bf1ed270dbc915990",
+  "size_bytes": 19186074,
+  "architecture": "YOLO11 (yolo11s), 6-class detector",
+  "classes": [
+    "missing_hole",
+    "mouse_bite",
+    "open_circuit",
+    "short",
+    "spur",
+    "spurious_copper"
+  ],
+  "ultralytics_version": "8.4.227",
+  "checkpoint_saved_utc": "2026-12-05T21:50:44.964308+00:00",
+  "training": {
+    "base_model": "models/pretrained/yolo11s.pt",
+    "dataset_yaml_at_training_time": "/content/pcb-ai/dataset/PCB_Combined/data.yaml",
+    "epochs_configured": 100,
+    "epochs_completed": 81,
+    "stopped_early": true,
+    "best_epoch": 61,
+    "imgsz": 640,
+    "batch": 8,
+    "patience": 20,
+    "optimizer": "AdamW",
+    "lr0": 0.001,
+    "cos_lr": true,
+    "multi_scale_as_recorded": true,
+    "multi_scale_note": "Recorded as boolean True. In this Ultralytics version multi_scale is a float fraction, so True was read as 1.0: image sizes were sampled from 32px up to 2x imgsz, not +/-50%. Retrain with the fixed train_yolo.py (multi_scale=0.5) to compare.",
+    "run_name_at_training_time": "pcb_detector-4"
+  },
+  "metrics": {
+    "split": "validation (embedded in the checkpoint; not independently reproduced; NOT a held-out test score)",
+    "precision": 0.9504,
+    "recall": 0.9077,
+    "map50": 0.9607,
+    "map50_95": 0.5647,
+    "best_epoch_row": {
+      "epoch": 61,
+      "precision": 0.9504,
+      "recall": 0.9077,
+      "map50": 0.9607,
+      "map50_95": 0.5647
+    },
+    "last_epoch_row": {
+      "epoch": 81,
+      "precision": 0.9554,
+      "recall": 0.9188,
+      "map50": 0.9603,
+      "map50_95": 0.4969
+    }
+  },
+  "caveats": [
+    "Validation-split numbers: the split used for early stopping and best-epoch selection, so optimistic.",
+    "mAP50 is far above mAP50-95: defects are found but boxes are loose at strict IoU.",
+    "No per-class metrics, confusion matrix or held-out test score are recorded. Run scripts/evaluate_model.py --split test."
+  ]
+}

@@ -1,0 +1,23 @@
+# Exact versions the automated test suite was last run against.
+#
+#     pip install -r requirements.txt -c constraints.txt
+#
+# This pins the DIRECT dependencies only; it is not a full transitive lock with
+# hashes. torch is deliberately left unpinned: the right build (CPU vs the CUDA
+# variant for your GPU) is platform-specific. Once you have a working
+# environment, capture it exactly with `pip freeze > requirements-freeze.txt`.
+#
+# ultralytics is the release that trained models/best.pt. The tests that cover
+# training/inference code use stand-ins for ultralytics and torch (those packages
+# were not installed where the suite was run), so verify a real train/predict
+# run on your machine after changing versions.
+
+streamlit==1.68.0
+ultralytics-opencv-headless==8.4.227
+google-genai==3.8.0
+python-dotenv==1.2.4
+opencv-python-headless==5.0.0.93
+numpy==2.5.4
+pillow==13.0.0.post1
+PyYAML==6.0.3
+pytest==9.2.0

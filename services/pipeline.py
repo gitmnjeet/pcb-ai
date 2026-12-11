@@ -25,6 +25,7 @@ from pathlib import Path
 
 from training.inference import PCBDetector
 from services.explanation_engine import ExplanationEngine
+from services.report_utils import normalize_result
 
 
 class PCBInspectionPipeline:
@@ -105,4 +106,7 @@ class PCBInspectionPipeline:
         print(f"Pipeline completed in {result['pipeline_time_sec']} sec")
         print("=" * 60)
 
-        return result
+        # Normalise severities and record YOLO-vs-AI class review here, so
+        # every consumer (UI, CLI, scripts) sees the same trustworthy shape
+        # instead of each having to remember to do it.
+        return normalize_result(result)

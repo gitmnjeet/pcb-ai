@@ -32,13 +32,21 @@ from services.pipeline import PCBInspectionPipeline
 from services.crop_defects import enhance_clarity
 from services.image_quality import assess_quality
 from services.report_utils import (
-    SEVERITY_ORDER,
+    ALL_SEVERITIES,
+    CLASS_CONFIRMED,
+    CLASS_CORRECTED,
+    class_review,
     normalize_result,
     overall_verdict,
+    pretty_class,
+    severity_counts,
+    severity_of,
     sorted_by_severity,
     dedupe_labels,
     build_markdown_report,
 )
+from services.ui_compat import fill_width
+from services.uploads import persist_upload, prune_old_sessions
 from training.inference import DEFAULT_MODEL_PATH, MODELS_DIR, RUNS_DIR
 
 try:
@@ -100,10 +108,15 @@ MODE_HELP = (
 # Session-scoped scratch space
 # =========================================================
 
+SESSIONS_ROOT = Path(tempfile.gettempdir()) / "pcb_ai_sessions"
+
 if "_session_id" not in st.session_state:
     st.session_state["_session_id"] = str(uuid.uuid4())
+    # New session: sweep up folders abandoned by old ones so a long-running
+    # server doesn't slowly fill its temp disk.
+    prune_old_sessions(SESSIONS_ROOT)
 
-SESSION_DIR = Path(tempfile.gettempdir()) / "pcb_ai_sessions" / st.session_state["_session_id"]
+SESSION_DIR = SESSIONS_ROOT / st.session_state["_session_id"]
 SESSION_DIR.mkdir(parents=True, exist_ok=True)
 
 
@@ -215,47 +228,67 @@ def load_pipeline():
 # =========================================================
 # Cached inspection — avoids re-calling the model/Gemini
 # every time an unrelated widget triggers a Streamlit rerun.
-# The leading underscore on `_pipeline` tells Streamlit to
-# skip hashing that argument (it isn't hashable anyway).
+#
+# IMPORTANT: this function must stay free of side effects.
+# On a cache hit Streamlit returns the stored result without
+# running the body, so anything done here (like writing the
+# upload to disk) silently does not happen for the current
+# session. The image is therefore persisted by the caller via
+# persist_upload() BEFORE this is called, on every rerun.
+#
+# Arguments starting with an underscore are not hashed:
+#   _pipeline    - not hashable.
+#   _image_path  - a per-session temp path; the cache is keyed on
+#                  `image_hash` (the content) instead, so identical
+#                  boards share one result across sessions. It is
+#                  only read on a cache miss, and the caller has
+#                  already ensured the file exists by then.
+# `model_id` is hashed so replacing the weights invalidates results.
 # =========================================================
 
 @st.cache_data(show_spinner=False, max_entries=100)
 def run_inspection_cached(
-    _pipeline, image_bytes: bytes, dest_name: str,
+    _pipeline, _image_path: str, image_hash: str, model_id: str,
     confidence: float, iou: float, imgsz: int, augment: bool, tiled: bool,
 ):
-    dest = SESSION_DIR / dest_name
-    dest.write_bytes(image_bytes)
     result = _pipeline.inspect(
-        dest, confidence=confidence, iou=iou, imgsz=imgsz, augment=augment, tiled=tiled,
+        Path(_image_path),
+        confidence=confidence, iou=iou, imgsz=imgsz, augment=augment, tiled=tiled,
     )
     return normalize_result(result)
 
 
+def model_identity(pipeline) -> str:
+    """Changes when the loaded weights file is swapped or retrained."""
+    path = Path(str(pipeline.detector.model_path))
+    try:
+        return f"{path}|{path.stat().st_mtime_ns}"
+    except OSError:
+        return str(path)
+
+
 # =========================================================
-# Image helpers — image is read from disk once per file,
-# not once per defect card. Thumbnails go through the same
+# Image helpers — the upload is decoded once per file and
+# passed around as an array (no re-reading from disk per defect
+# card). Thumbnails go through the same
 # clarity enhancement the backend uses on Gemini's crops, so
 # what the user sees matches what the model actually analyzed.
 # =========================================================
-
-def load_image_bgr(image_path: Path):
-    img = cv2.imread(str(image_path))
-    if img is None:
-        raise FileNotFoundError(f"Could not read image: {image_path}")
-    return img
-
 
 def draw_boxes(img_bgr, detections: list):
     img = img_bgr.copy()
     for det in detections:
         bbox = det["bbox"]
-        severity = det.get("explanation", {}).get("severity", "Unknown")
+        severity = severity_of(det)
         color = BOX_COLOR_BGR.get(severity, (150, 150, 150))
 
         x1, y1, x2, y2 = (int(bbox["x1"]), int(bbox["y1"]), int(bbox["x2"]), int(bbox["y2"]))
         cv2.rectangle(img, (x1, y1), (x2, y2), color, 2)
         label = f"#{det.get('id', '?')} {det['class']}"
+        review = class_review(det)
+        if review["status"] == CLASS_CORRECTED:
+            # Keep YOLO's class and flag the disagreement on the image too.
+            label += f" (AI: {review['ai_class']})"
         cv2.putText(img, label, (x1, max(y1 - 8, 12)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
 
     return cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
@@ -276,27 +309,52 @@ def crop_thumbnail(img_bgr, bbox: dict, padding: int = 15):
 # Rendering
 # =========================================================
 
+def render_class_review(det: dict):
+    """Shows YOLO's class and the AI-reviewed type side by side. Neither
+    replaces the other, so the report stays traceable to the detector."""
+    review = class_review(det)
+
+    if review["status"] == CLASS_CORRECTED:
+        st.warning(
+            f"**Class disagreement.** YOLO predicted **{pretty_class(review['yolo_class'])}**, "
+            f"but the AI review of the cropped image suggests "
+            f"**{pretty_class(review['ai_class'])}**. Verify manually before disposition.",
+            icon="🔍",
+        )
+    elif review["status"] == CLASS_CONFIRMED:
+        st.caption(
+            f"YOLO class: {pretty_class(review['yolo_class'])} · "
+            f"AI-reviewed type: {pretty_class(review['ai_class'])} ✓ agree"
+        )
+    else:
+        st.caption(
+            f"YOLO class: {pretty_class(review['yolo_class'])} · "
+            "AI-reviewed type: not available"
+        )
+
+
 def render_defect_card(det: dict, img_bgr):
-    exp = det.get("explanation", {})
-    severity = exp.get("severity", "Unknown")
+    exp = det.get("explanation") or {}
+    severity = severity_of(det)
 
     with st.container(border=True):
         thumb_col, info_col = st.columns([1, 3])
 
         with thumb_col:
             try:
-                st.image(crop_thumbnail(img_bgr, det["bbox"]), use_container_width=True)
+                st.image(crop_thumbnail(img_bgr, det["bbox"]), **fill_width(st.image))
             except Exception:
                 st.caption("Preview unavailable")
 
         with info_col:
             top_left, top_right = st.columns([3, 1])
             with top_left:
-                st.markdown(f"**#{det.get('id', '?')} — {det['class'].replace('_', ' ').title()}**")
+                st.markdown(f"**#{det.get('id', '?')} — {pretty_class(det['class'])}**")
             with top_right:
                 st.markdown(severity_badge_html(severity), unsafe_allow_html=True)
 
             st.caption(f"Detection confidence: {det['confidence']:.1%}")
+            render_class_review(det)
             st.markdown(f"**What's wrong**  \n{exp.get('explanation', 'N/A')}")
             st.markdown(f"**Likely cause**  \n{exp.get('root_cause', 'N/A')}")
             st.markdown(f"**Recommended fix**  \n{exp.get('recommended_fix', 'N/A')}")
@@ -310,12 +368,13 @@ def render_defect_card(det: dict, img_bgr):
                 )
 
 
-def render_single_result(image_path: Path, result: dict, quality: dict, key_suffix: str):
+def render_single_result(img_bgr, result: dict, quality: dict, key_suffix: str):
+    """`img_bgr` is the already-decoded upload, not a path: rendering never
+    touches the filesystem, so it cannot fail on a missing temp file."""
     detections = sorted_by_severity(result.get("detections", []))
     total = result.get("total_defects", 0)
     elapsed = result.get("pipeline_time_sec", None)
     settings = result.get("scan_settings", {})
-    img_bgr = load_image_bgr(image_path)
 
     for warning in quality.get("warnings", []):
         st.warning(warning, icon="⚠️")
@@ -332,9 +391,9 @@ def render_single_result(image_path: Path, result: dict, quality: dict, key_suff
     with left:
         st.markdown("**Annotated image**")
         if detections:
-            st.image(draw_boxes(img_bgr, detections), use_container_width=True)
+            st.image(draw_boxes(img_bgr, detections), **fill_width(st.image))
         else:
-            st.image(cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB), use_container_width=True)
+            st.image(cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB), **fill_width(st.image))
         if settings:
             if settings.get("tiled"):
                 mode_note = "maximum recall (tiled scan)"
@@ -353,10 +412,10 @@ def render_single_result(image_path: Path, result: dict, quality: dict, key_suff
 
         if total:
             st.write("")
-            for sev in SEVERITY_ORDER:
-                count = sum(1 for d in detections if d.get("explanation", {}).get("severity") == sev)
-                if count:
-                    st.markdown(f"{severity_badge_html(sev)} &nbsp; {count}", unsafe_allow_html=True)
+            counts = severity_counts(detections)
+            for sev in ALL_SEVERITIES:  # includes Unknown, so no defect goes uncounted
+                if counts[sev]:
+                    st.markdown(f"{severity_badge_html(sev)} &nbsp; {counts[sev]}", unsafe_allow_html=True)
 
         st.write("")
         dl1, dl2 = st.columns(2)
@@ -367,7 +426,7 @@ def render_single_result(image_path: Path, result: dict, quality: dict, key_suff
                 file_name=f"{Path(result['image']).stem}_report.json",
                 mime="application/json",
                 key=f"json_dl_{key_suffix}",
-                use_container_width=True,
+                **fill_width(st.download_button),
             )
         with dl2:
             st.download_button(
@@ -376,7 +435,7 @@ def render_single_result(image_path: Path, result: dict, quality: dict, key_suff
                 file_name=f"{Path(result['image']).stem}_report.md",
                 mime="text/markdown",
                 key=f"md_dl_{key_suffix}",
-                use_container_width=True,
+                **fill_width(st.download_button),
             )
 
     if not detections:
@@ -424,7 +483,15 @@ def main():
         )
         return
 
-    pipeline = load_pipeline()
+    try:
+        pipeline = load_pipeline()
+    except Exception as e:
+        st.error(
+            f"**Could not start the inspection pipeline:** {e}\n\n"
+            "Check that the model file is a valid YOLO checkpoint and that "
+            "`GEMINI_API_KEY` is correct, then restart the app."
+        )
+        return
 
     with st.sidebar:
         st.markdown("### Detection mode")
@@ -460,7 +527,7 @@ def main():
             st.caption(f"Weights: `{pipeline.detector.model_path}`")
 
         st.divider()
-        if st.button("Clear session data", use_container_width=True):
+        if st.button("Clear session data", **fill_width(st.button)):
             run_inspection_cached.clear()
             shutil.rmtree(SESSION_DIR, ignore_errors=True)
             SESSION_DIR.mkdir(parents=True, exist_ok=True)
@@ -479,8 +546,9 @@ def main():
 
     labels = dedupe_labels([f.name for f in uploaded_files])
 
-    results = []  # list of (label, image_path, result, quality)
+    results = []  # list of (label, decoded_image_bgr, result, quality)
     progress = st.progress(0.0, text="Starting inspection…")
+    model_id = model_identity(pipeline)
 
     for i, (uploaded_file, label) in enumerate(zip(uploaded_files, labels)):
         progress.progress(
@@ -488,15 +556,22 @@ def main():
             text=f"Inspecting {label} ({i + 1}/{len(uploaded_files)})…",
         )
 
-        dest_name = f"{i}_{uploaded_file.name}"
         image_bytes = uploaded_file.getvalue()
 
         decoded = cv2.imdecode(np.frombuffer(image_bytes, np.uint8), cv2.IMREAD_COLOR)
+        if decoded is None:
+            st.error(f"Could not read **{label}** as an image — it may be corrupt or an unsupported format.")
+            continue
         quality = assess_quality(decoded)
 
         try:
+            # Persist OUTSIDE the cached function, on every rerun: a cache
+            # hit skips the function body, so writing inside it would leave
+            # this session without the file (see services/uploads.py).
+            image_path, image_hash = persist_upload(SESSION_DIR, image_bytes, uploaded_file.name)
+
             result = run_inspection_cached(
-                pipeline, image_bytes, dest_name,
+                pipeline, str(image_path), image_hash, model_id,
                 confidence, iou,
                 mode_settings["imgsz"], mode_settings["augment"], mode_settings["tiled"],
             )
@@ -506,7 +581,7 @@ def main():
 
         result = dict(result)
         result["image"] = uploaded_file.name  # keep the human-friendly name for reports
-        results.append((label, SESSION_DIR / dest_name, result, quality))
+        results.append((label, decoded, result, quality))
 
     progress.progress(1.0, text="Done.")
     progress.empty()
@@ -517,13 +592,13 @@ def main():
     st.divider()
 
     if len(results) == 1:
-        label, image_path, result, quality = results[0]
-        render_single_result(image_path, result, quality, key_suffix="0")
+        label, img_bgr, result, quality = results[0]
+        render_single_result(img_bgr, result, quality, key_suffix="0")
     else:
         tabs = st.tabs([label for label, _, _, _ in results])
-        for tab, (i, (label, image_path, result, quality)) in zip(tabs, enumerate(results)):
+        for tab, (i, (label, img_bgr, result, quality)) in zip(tabs, enumerate(results)):
             with tab:
-                render_single_result(image_path, result, quality, key_suffix=str(i))
+                render_single_result(img_bgr, result, quality, key_suffix=str(i))
 
     st.markdown(
         "<div class='pcb-footer'>AI-assisted inspection — verify Critical and High severity "

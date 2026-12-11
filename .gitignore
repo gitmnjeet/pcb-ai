@@ -1,38 +1,33 @@
-# Dataset
+# --- Secrets ---------------------------------------------------------------
+.env
+.env.*
+!.env.example
+
+# --- Python ----------------------------------------------------------------
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+*.egg-info/
+
+# --- Data and generated output ----------------------------------------------
 dataset/
-
-# Training outputs
 runs/
-
-# Test images
+evaluation/
+outputs/
 test_images/
 
-# Generated inference outputs
-outputs/
-
-# Model weights
-models/*.pt
+# --- Model weights ------------------------------------------------------------
+# Ignore every .pt at ANY depth under models/ (e.g. models/pretrained/yolo11s.pt;
+# the old `models/*.pt` pattern only matched files directly inside models/),
+# then re-include only the promoted model and its manifest.
+models/**/*.pt
 !models/best.pt
 !models/MANIFEST.json
 
-# Python
-__pycache__/
-*.py[cod]
-
-# Virtual environments
-venv/
-.venv/
-
-# IDE
+# --- Editors / OS -------------------------------------------------------------
 .vscode/
 .idea/
-
-# Jupyter
-.ipynb_checkpoints/
-
-# OS
-Thumbs.db
 .DS_Store
-
-
-.env
+Thumbs.db

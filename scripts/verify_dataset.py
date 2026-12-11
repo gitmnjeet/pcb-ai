@@ -24,8 +24,18 @@ crash training but quietly cap the accuracy you can ever reach:
    generalization — the number looks great and the model
    underperforms in the field.
 
-Usage
------
+7. A dataset that is not really there. An empty folder, a missing
+   data.yaml, missing/empty train or valid splits, or labels that
+   contain no objects at all used to print "Dataset looks clean"
+   and return True, because every check only inspected what it
+   happened to find. Nothing found is not the same as nothing
+   wrong. These are now blocking errors.
+
+Exit status
+-----------
+0 = dataset is usable, 1 = problems found (also returned as
+verify()'s bool). Scripts and CI can rely on it.
+
     python scripts/verify_dataset.py
     python scripts/verify_dataset.py --dataset dataset/PCB_Combined
 =========================================================
@@ -35,6 +45,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import sys
 from pathlib import Path
 
 import yaml
@@ -44,21 +55,45 @@ ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DATASET = ROOT / "dataset" / "PCB_Combined"
 
 SPLITS = ["train", "valid", "test"]
+
+# Training cannot run without these; "test" is optional but recommended
+# (it is the only held-out set for an honest final evaluation).
+REQUIRED_SPLITS = ("train", "valid")
 IMG_EXTS = {".jpg", ".jpeg", ".png", ".bmp"}
 COORD_EPS = 1e-4
 
 
-def load_class_names(dataset_path: Path) -> list[str]:
+def load_data_yaml(dataset_path: Path) -> tuple[dict | None, str | None]:
+    """Returns (data, problem). `problem` is a human-readable reason the
+    file is unusable, or None."""
+
     data_yaml = dataset_path / "data.yaml"
-    if not data_yaml.exists():
-        print(f"⚠ No data.yaml found at {data_yaml} — label class-id bounds will not be checked.")
+    if not data_yaml.is_file():
+        return None, f"data.yaml not found at {data_yaml}"
+    try:
+        with open(data_yaml, "r") as f:
+            data = yaml.safe_load(f)
+    except (OSError, yaml.YAMLError) as e:
+        return None, f"data.yaml could not be read: {e}"
+    if not isinstance(data, dict):
+        return None, "data.yaml is empty or is not a YAML mapping"
+    return data, None
+
+
+def class_names_from(data: dict | None) -> list[str]:
+    if not data:
         return []
-    with open(data_yaml, "r") as f:
-        data = yaml.safe_load(f)
-    names = data.get("names", [])
+    names = data.get("names") or []
     if isinstance(names, dict):
         names = [names[k] for k in sorted(names.keys(), key=lambda k: int(k))]
     return list(names)
+
+
+def load_class_names(dataset_path: Path) -> list[str]:
+    data, problem = load_data_yaml(dataset_path)
+    if problem:
+        print(f"⚠ {problem} — label class-id bounds will not be checked.")
+    return class_names_from(data)
 
 
 def validate_label_file(lbl_path: Path, num_classes: int) -> list[str]:
@@ -103,8 +138,36 @@ def hash_file(path: Path) -> str:
 
 
 def verify(dataset_path: Path):
-    class_names = load_class_names(dataset_path)
+    dataset_path = Path(dataset_path)
+
+    # Blocking problems with the dataset's very existence/shape. Distinct
+    # from per-file findings below: these mean there is nothing valid to
+    # train on, however clean the (absent) files look.
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    if not dataset_path.is_dir():
+        errors.append(f"dataset directory does not exist: {dataset_path}")
+
+    data, yaml_problem = load_data_yaml(dataset_path)
+    class_names = class_names_from(data)
     num_classes = len(class_names)
+
+    if yaml_problem:
+        errors.append(yaml_problem)
+    else:
+        if not class_names:
+            errors.append("data.yaml has no 'names' (class list), so labels cannot be validated")
+        for key in ("train", "val"):
+            if not data.get(key):
+                errors.append(f"data.yaml is missing the required '{key}:' entry")
+        yaml_root = data.get("path")
+        if yaml_root and Path(str(yaml_root)).is_absolute() and not Path(str(yaml_root)).exists():
+            warnings.append(
+                f"data.yaml 'path' points at {yaml_root}, which does not exist on this machine — "
+                "training will fail to find the dataset. Re-run scripts/merge_datasets.py "
+                "(it rewrites data.yaml) or edit 'path:'."
+            )
 
     total_images = 0
     total_labels = 0
@@ -119,12 +182,23 @@ def verify(dataset_path: Path):
         image_dir = dataset_path / split / "images"
         label_dir = dataset_path / split / "labels"
 
+        required = split in REQUIRED_SPLITS
+
         if not image_dir.exists():
-            print(f"⚠ {split}: no images/ directory — skipping.")
+            msg = f"{split}: no images/ directory"
+            (errors if required else warnings).append(msg + (" (required for training)" if required else
+                " — no held-out test set, so final evaluation will not be independent"))
+            print(f"⚠ {msg} — skipping.")
             continue
 
         images = [p for p in image_dir.glob("*") if p.suffix.lower() in IMG_EXTS]
         labels = {p.stem: p for p in label_dir.glob("*.txt")} if label_dir.exists() else {}
+
+        if not images:
+            msg = f"{split}: images/ exists but contains no images"
+            (errors if required else warnings).append(msg)
+        if images and not label_dir.exists():
+            errors.append(f"{split}: has images but no labels/ directory")
 
         total_images += len(images)
 
@@ -162,6 +236,12 @@ def verify(dataset_path: Path):
         # Anything left in `labels` had no matching image.
         orphan_labels.extend(f"{split}/{p.name}" for p in labels.values())
 
+    total_instances = sum(class_counts.values())
+    if total_images == 0:
+        errors.append("no images found in any split")
+    elif total_labels > 0 and num_classes and total_instances == 0:
+        errors.append("label files contain no objects at all — there is nothing to learn from")
+
     duplicates = {h: files for h, files in image_hashes.items() if len(files) > 1}
     cross_split_dupes = {
         h: files for h, files in duplicates.items()
@@ -195,6 +275,16 @@ def verify(dataset_path: Path):
             print(f"  {name:<18} {count:>6}  ({pct:5.1f}%)")
         if total and max(class_counts.values(), default=0) > 3 * (total / max(len(class_names), 1)):
             print("  ⚠ Noticeably imbalanced — consider class weighting or oversampling.")
+
+    if errors:
+        print(f"\n✖ Blocking problems ({len(errors)}):")
+        for e in errors:
+            print(f"  - {e}")
+
+    if warnings:
+        print(f"\n⚠ Warnings ({len(warnings)}):")
+        for w in warnings:
+            print(f"  - {w}")
 
     if corrupt_images:
         print(f"\nCorrupt images ({len(corrupt_images)}):")
@@ -233,7 +323,7 @@ def verify(dataset_path: Path):
               "the duplicate from all but one split.")
 
     print("\n" + "=" * 60)
-    ok = not (corrupt_images or missing_labels or orphan_labels or malformed_labels or cross_split_dupes)
+    ok = not (errors or corrupt_images or missing_labels or orphan_labels or malformed_labels or cross_split_dupes)
     print("✅ Dataset looks clean." if ok else "⚠ Issues found — see above.")
     print("=" * 60)
 
@@ -244,7 +334,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset", type=Path, default=DEFAULT_DATASET)
     args = parser.parse_args()
-    verify(args.dataset)
+    sys.exit(0 if verify(args.dataset) else 1)
 
 
 if __name__ == "__main__":

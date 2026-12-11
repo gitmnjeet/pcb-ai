@@ -11,7 +11,7 @@ it returns.
 Reliability notes (read before changing retry logic)
 ------------------------------------------------------
 Two independent layers of retry are in play here, for two
-different failure modes:
+different failure modes, and they must NOT overlap:
 
 1. Transport-level (503 busy, 429 rate-limited, timeouts) —
    handled by the google-genai SDK's own HttpRetryOptions. This
@@ -26,15 +26,26 @@ different failure modes:
    JSON-formatting hiccups are usually transient and a second
    attempt commonly succeeds.
 
+Bug fixed: this loop used to ALSO retry APIError, on top of the
+SDK's own retries. A persistent 503 therefore cost up to
+3 (SDK) x 3 (ours) = 9 requests plus 5-30s sleeps between our
+rounds — minutes of latency before the inevitable fallback. Now an
+APIError that reaches us has already been retried by the SDK, so
+it is raised immediately. The one exception is when the SDK could
+not be configured with retry options (older google-genai): then
+nothing else is retrying transport errors, and this loop does it.
+
 Model selection
 ----------------
 The model id is configurable via GEMINI_MODEL so a model
 rename/deprecation on Google's side is a one-line .env change,
-not a code change. Defaults to gemini-3.6-flash — Google's
-current GA Flash-tier model with the strongest multimodal/
-spatial reasoning in that tier as of mid-2026, at a lower
-output-token price than the previous gemini-3.5-flash. Pin an
-older model in .env if you hit any regressions.
+not a code change. Defaults to gemini-3.8-flash, Google's
+current GA Flash-tier model (released 2026-09-02). If that id
+is ever rejected as not found (HTTP 404 — e.g. it was retired),
+the service switches once to GEMINI_FALLBACK_MODEL (default
+gemini-3.6-flash, which Google documents as still supported)
+instead of silently losing every AI explanation. Set
+GEMINI_FALLBACK_MODEL= (empty) to disable that.
 
 Author : Jasmeen
 =========================================================
@@ -59,7 +70,8 @@ from google.genai.errors import APIError
 
 load_dotenv()
 
-DEFAULT_MODEL = "gemini-3.6-flash"
+DEFAULT_MODEL = "gemini-3.8-flash"
+DEFAULT_FALLBACK_MODEL = "gemini-3.6-flash"
 
 # Retried automatically at the transport layer by the SDK.
 RETRYABLE_HTTP_STATUS = [429, 500, 502, 503, 504]
@@ -67,7 +79,13 @@ RETRYABLE_HTTP_STATUS = [429, 500, 502, 503, 504]
 
 class GeminiService:
 
-    def __init__(self, model: str | None = None, max_attempts: int = 3, timeout_sec: float = 60.0):
+    def __init__(
+        self,
+        model: str | None = None,
+        max_attempts: int = 3,
+        timeout_sec: float = 60.0,
+        fallback_model: str | None = None,
+    ):
 
         api_key = os.getenv("GEMINI_API_KEY")
 
@@ -77,26 +95,38 @@ class GeminiService:
         self.model = model or os.getenv("GEMINI_MODEL", DEFAULT_MODEL)
         self.max_attempts = max_attempts
 
-        http_options = types.HttpOptions(
-            timeout=int(timeout_sec * 1000),
-            retry_options=types.HttpRetryOptions(
-                attempts=3,
-                initial_delay=1.0,
-                max_delay=15.0,
-                exp_base=2.0,
-                http_status_codes=RETRYABLE_HTTP_STATUS,
-            ),
+        fallback = fallback_model if fallback_model is not None else os.getenv(
+            "GEMINI_FALLBACK_MODEL", DEFAULT_FALLBACK_MODEL
         )
+        fallback = (fallback or "").strip()
+        self.fallback_model = fallback if fallback and fallback != self.model else None
+
+        # True when the SDK itself retries transport errors, in which case
+        # generate() must not retry them a second time (see module docstring).
+        self._sdk_retries = True
 
         try:
+            http_options = types.HttpOptions(
+                timeout=int(timeout_sec * 1000),
+                retry_options=types.HttpRetryOptions(
+                    attempts=3,
+                    initial_delay=1.0,
+                    max_delay=15.0,
+                    exp_base=2.0,
+                    http_status_codes=RETRYABLE_HTTP_STATUS,
+                ),
+            )
             self.client = genai.Client(api_key=api_key, http_options=http_options)
-        except TypeError:
-            # Defensive fallback for a google-genai version whose
-            # HttpOptions/HttpRetryOptions shape differs from the one
-            # this was written against — better to run without
-            # SDK-level retry/timeout tuning than to fail to start.
+        except (TypeError, AttributeError, ValueError):
+            # An older google-genai that lacks HttpRetryOptions (absent in 1.20, present by 1.30)
+            # or whose HttpOptions differs from what this was written against
+            # raises AttributeError/TypeError/ValueError — building the options
+            # used to sit OUTSIDE this try, so that crashed startup. Better to
+            # run without SDK-level retry/timeout tuning than not to start; the
+            # retry loop in generate() takes over transport retries in that case.
             print("Gemini SDK does not support the configured http_options; using client defaults.")
             self.client = genai.Client(api_key=api_key)
+            self._sdk_retries = False
 
         print(f"Using Gemini Model : {self.model}")
 
@@ -148,6 +178,31 @@ class GeminiService:
         base = min(5 * (attempt + 1), 30)
         return base + random.uniform(0, 1.5)
 
+    def _request(self, parts: list):
+        """One logical request. If the configured model id is rejected as
+        not found (HTTP 404), switches to the fallback model and re-issues
+        the SAME request inside this same attempt — so a retired model id
+        costs neither a retry attempt nor every AI explanation."""
+
+        def call():
+            return self.client.models.generate_content(
+                model=self.model,
+                contents=parts,
+                config=types.GenerateContentConfig(response_mime_type="application/json"),
+            )
+
+        try:
+            return call()
+        except APIError as e:
+            if getattr(e, "code", None) == 404 and self.fallback_model:
+                print(
+                    f"Model '{self.model}' was not found; "
+                    f"switching to fallback '{self.fallback_model}'."
+                )
+                self.model, self.fallback_model = self.fallback_model, None
+                return call()
+            raise
+
     # =====================================================
     # Generate Explanation
     # =====================================================
@@ -168,19 +223,24 @@ class GeminiService:
 
         for attempt in range(self.max_attempts):
             try:
-                response = self.client.models.generate_content(
-                    model=self.model,
-                    contents=parts,
-                    config=types.GenerateContentConfig(response_mime_type="application/json"),
-                )
+                response = self._request(parts)
             except APIError as e:
                 last_error = e
                 code = getattr(e, "code", None)
                 print(f"Gemini API error {code} on attempt {attempt + 1}/{self.max_attempts}: {e}")
-                if attempt < self.max_attempts - 1:
+
+                # Transport errors were already retried by the SDK; retrying
+                # here too would multiply them (3 x 3 requests). Only do it
+                # when the SDK is NOT doing so, and only for retryable codes.
+                if (
+                    not self._sdk_retries
+                    and code in RETRYABLE_HTTP_STATUS
+                    and attempt < self.max_attempts - 1
+                ):
                     time.sleep(self._backoff(attempt))
                     continue
-                raise RuntimeError(f"Gemini API error after {self.max_attempts} attempts: {e}") from e
+
+                raise RuntimeError(f"Gemini API error {code}: {e}") from e
 
             text = getattr(response, "text", None)
             if not text:

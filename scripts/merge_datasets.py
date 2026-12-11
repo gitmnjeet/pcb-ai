@@ -41,10 +41,21 @@ Bugs fixed here (read before changing DEEPPCB_MAP / PCB_MAP)
    pass --include-unlabeled if you've confirmed they really are
    intentional background images.
 
+3. Stale files on re-runs: merging only ever ADDED files to
+   dataset/PCB_Combined. If a source dataset changed between runs
+   (an image dropped, a class remapped, a prefix renamed), last
+   run's now-obsolete images and labels stayed behind and were
+   silently trained on, with nothing to say they no longer came
+   from the current sources. Each run now starts by removing the
+   generated images/ and labels/ folders (only those, never the
+   output root or anything else in it) so the result reflects the
+   current sources exactly. Pass --no-clean to append instead.
+
 Usage
 -----
     python scripts/merge_datasets.py
     python scripts/merge_datasets.py --include-unlabeled
+    python scripts/merge_datasets.py --no-clean
 =========================================================
 """
 
@@ -109,6 +120,8 @@ PCB_MAP = {0: 0, 1: 1, 2: 2, 3: 3, 4: 4, 5: 5}
 
 SPLITS = ["train", "valid", "test"]
 
+IMG_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
+
 
 # ==========================================================
 
@@ -153,7 +166,29 @@ def verify_class_order(dataset_path: Path, assumed_order: list[str], label: str)
 # ==========================================================
 
 
-def make_dirs():
+def clean_output() -> int:
+    """Removes what a previous merge generated, so this run's output reflects
+    only the current sources. Deliberately narrow: just OUTPUT/<split>/images
+    and OUTPUT/<split>/labels (plus the old data.yaml), never OUTPUT itself or
+    any other file a user may have put there. Returns how many folders it
+    removed. Reads OUTPUT at call time (tests re-point it)."""
+
+    removed = 0
+    for split in SPLITS:
+        for sub in ("images", "labels"):
+            target = OUTPUT / split / sub
+            if target.is_dir():
+                shutil.rmtree(target)
+                removed += 1
+    (OUTPUT / "data.yaml").unlink(missing_ok=True)
+    return removed
+
+
+def make_dirs(clean: bool = True):
+    if clean:
+        removed = clean_output()
+        if removed:
+            print(f"Cleared {removed} folder(s) from the previous merge in {OUTPUT}")
     for split in SPLITS:
         (OUTPUT / split / "images").mkdir(parents=True, exist_ok=True)
         (OUTPUT / split / "labels").mkdir(parents=True, exist_ok=True)
@@ -188,7 +223,9 @@ def merge_dataset(dataset_path: Path, prefix: str, mapping: dict, include_unlabe
             print(f"  {split}: no images/ dir — skipping split.")
             continue
 
-        images = list(image_dir.glob("*"))
+        # Only real images, in a stable order (a stray .DS_Store / Thumbs.db /
+        # labels.cache must not be copied in as if it were a sample).
+        images = sorted(p for p in image_dir.glob("*") if p.suffix.lower() in IMG_EXTS)
         copied, skipped_unlabeled, skipped_empty = 0, 0, 0
 
         for img in images:
@@ -253,6 +290,13 @@ def main():
             "missing their label."
         ),
     )
+    parser.add_argument(
+        "--no-clean", action="store_true",
+        help=(
+            "Keep whatever a previous merge left in the output folder and add to "
+            "it, instead of rebuilding it from scratch (the default)."
+        ),
+    )
     args = parser.parse_args()
 
     print("=" * 60)
@@ -262,7 +306,7 @@ def main():
     verify_class_order(DEEPPCB, DEEPPCB_ASSUMED_ORDER, "DeepPCB")
     verify_class_order(PCBDEFECT, PCBDEFECT_ASSUMED_ORDER, "PCB Defects")
 
-    make_dirs()
+    make_dirs(clean=not args.no_clean)
 
     class_counts: Counter = Counter()
 

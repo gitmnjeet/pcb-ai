@@ -123,12 +123,20 @@ class PCBDetector:
         imgsz=1280,
         tile_size=960,
         overlap=0.2,
-        merge_iou=0.5,
+        merge_iou=None,
         class_conf_overrides: dict[str, float] | None = None,
     ):
         """Runs a whole-image pass PLUS inference on overlapping
         tiles of the original (full-resolution) image, then merges
         everything with class-aware NMS.
+
+        merge_iou
+            IoU above which two same-class boxes from different passes
+            are treated as the same defect. Defaults to `iou`, so the
+            user-facing IoU setting controls the final cross-tile
+            suppression as well as each pass's own NMS. (It used to be
+            a fixed 0.5 that the IoU slider could not reach.) Pass an
+            explicit value only to deliberately decouple the two.
 
         Why both a whole-image pass and tiles: tiles alone can split
         a larger defect awkwardly across a tile boundary; the
@@ -139,6 +147,9 @@ class PCBDetector:
         tile count — so it's intended as an explicit "maximum recall"
         mode, not the default scan.
         """
+
+        if merge_iou is None:
+            merge_iou = iou
 
         image_path = Path(image_path)
         image = cv2.imread(str(image_path))

@@ -188,6 +188,54 @@ DEFECT_KB: dict[str, dict[str, str]] = {
 }
 
 
+# Names Gemini (or a differently-labelled dataset) commonly uses for the
+# six standard classes. Only used to decide whether the AI review AGREES
+# with the YOLO class, so "short circuit" is not reported as a
+# disagreement with "short". Deliberately conservative: anything not
+# listed is compared as-is, and a mismatch just asks a human to look.
+_CLASS_ALIASES = {
+    "short_circuit": "short",
+    "shorted": "short",
+    "mousebite": "mouse_bite",
+    "mouse_bites": "mouse_bite",
+    "mousebites": "mouse_bite",
+    "open": "open_circuit",
+    "opens": "open_circuit",
+    "open_circuits": "open_circuit",
+    "pin_hole": "missing_hole",
+    "pinhole": "missing_hole",
+    "missing_holes": "missing_hole",
+    "spurs": "spur",
+    "copper": "spurious_copper",
+    "spurious": "spurious_copper",
+}
+
+# Values meaning "the model did not actually give us a class".
+_NO_CLASS = {"", "n/a", "na", "none", "null", "unknown", "unsure", "unclear"}
+
+
+def canonical_class(name) -> str | None:
+    """Normalises a defect-class label to snake_case and resolves
+    common aliases, so two labels can be compared reliably.
+
+    Returns None when `name` carries no usable class (empty, "N/A",
+    "unknown", ...) — callers treat that as "not reviewed", never as
+    agreement.
+    """
+
+    if name is None:
+        return None
+
+    text = str(name).strip().lower()
+    if text in _NO_CLASS:
+        return None
+
+    key = "_".join(text.replace("-", " ").replace("_", " ").split())
+    if key in _NO_CLASS:
+        return None
+    return _CLASS_ALIASES.get(key, key)
+
+
 def lookup(class_name: str) -> dict[str, str]:
     """Case/format-tolerant lookup. Falls back to a generic
     entry for classes not in the KB (e.g. a future retrain adds
